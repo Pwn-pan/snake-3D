@@ -75,6 +75,21 @@ public class LeaderboardClient : MonoBehaviour
         public string name;
         public int score;
         public float seconds;
+
+        /// <summary>
+        /// 本局随机种子，服务端据此重放。
+        /// 用 int 传输：Unity 的 JsonUtility 不支持 uint 序列化。
+        /// </summary>
+        public int seed;
+
+        /// <summary>本局步数，与 trail 解包后的长度一致。</summary>
+        public int moves;
+
+        /// <summary>移动轨迹（Base64 编码，每步 3 bit）。</summary>
+        public string trail;
+
+        /// <summary>本局唯一标识，服务端用它防止同一次成绩重复提交。</summary>
+        public string runId;
     }
 
     // ---------------- 本地存储 ----------------
@@ -178,7 +193,14 @@ public class LeaderboardClient : MonoBehaviour
         return LocalTop(board, limit);
     }
 
-    public async Task<bool> SubmitAsync(int difficulty, int mapSize, int score, float seconds)
+    /// <summary>
+    /// 提交成绩。
+    ///
+    /// 带上本局的「种子 + 移动轨迹」，服务端会重放整局自己算分，
+    /// 客户端报的分数只用来对照——这样分数就没法伪造了。
+    /// </summary>
+    public async Task<bool> SubmitAsync(int difficulty, int mapSize, int score, float seconds,
+                                        RunSnapshot run)
     {
         string board = BoardId(difficulty, mapSize);
 
@@ -192,7 +214,11 @@ public class LeaderboardClient : MonoBehaviour
             board = board,
             name = PlayerName,
             score = score,
-            seconds = seconds
+            seconds = seconds,
+            seed = unchecked((int)run.seed),
+            moves = run.trail != null ? run.trail.Count : 0,
+            trail = TrailCodec.Pack(run.trail),
+            runId = Guid.NewGuid().ToString("N")
         };
 
         string url = $"{endpoint.TrimEnd('/')}/submit";
@@ -201,7 +227,7 @@ public class LeaderboardClient : MonoBehaviour
         if (!resp.ok) { Error = resp.error; return false; }
 
         Error = null;
-        Debug.Log($"[排行榜] 提交 {payload.board} = {score}（{seconds:0.0}s）");
+        Debug.Log($"[排行榜] 提交 {payload.board} = {score}（{seconds:0.0}s，{payload.moves} 步）");
         return true;
     }
 

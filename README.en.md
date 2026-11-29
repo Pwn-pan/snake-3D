@@ -53,19 +53,40 @@ Requirements: Windows 10 / 11 (64-bit) and a DX11-capable GPU. **No Unity instal
 | Map | Food | Easy / Normal / Hard target |
 |---|---|---|
 | 3×3×3 | 1 | 5 / 8 / 14 |
-| 5×5×5 | 2 | 25 / 38 / 63 |
+| 5×5×5 | 2 | 25 / 38 / 62 |
 | 7×7×7 | 3 | 69 / 103 / 172 |
+
+> Targets use `Mathf.RoundToInt` (ties round to even), so 5×5×5 Hard is 62, not 63.
 
 ## Features
 
 - **Grid logic, smooth visuals** — the simulation steps one cell every 0.5 s while the renderer interpolates between cells; turns are only accepted on grid points.
 - **A body that fills its path** — every visited cell has solid geometry, with extra filler blocks at corners, so the snake never shows gaps.
-- **Fully procedural audio** — a 16-second looping soundtrack (chords, bass, melody, percussion) and every sound effect are synthesised at runtime. No audio assets in the repo.
+- **Procedurally synthesised audio** — a 16-second looping soundtrack (chords, bass, melody, percussion) and every sound effect are synthesised at runtime. The Laoda theme additionally ships a face texture, an iced-tea model and its own sound effects.
 - **Two camera modes** — a fixed third-person view that orbits the head on a circle (the head stays centred), or a free orbit view around the map.
 - **Real-time lighting** — a directional light that follows the camera, a point light attached to the head, fog, soft shadows.
 - **Layer highlight** — the horizontal layer containing the head is outlined with translucent blocks and a wireframe box, making height easy to judge.
-- **Leaderboard**: one board per difficulty + map, storing nickname, score and run time; a name keeps only its best run. Data is stored locally, with a hook for a cloud backend.
+- **Cheat-resistant leaderboard** — one board per difficulty + map, storing nickname, score and run time; a name keeps only its best run. The score is computed by the server, which replays the run — the client cannot inflate it (see below).
 - Settings (volumes, speed, camera responsiveness, view mode) persist through `PlayerPrefs`.
+
+## Leaderboard anti-cheat
+
+The leaderboard does not take the client's reported score at face value — editing it in memory would be
+trivial. Instead the client records the **run seed** and **every step direction** (3 bits per step),
+and the server replays the whole run to **compute the true score itself**. If the two disagree, the
+submission is rejected.
+
+For this to work, food placement moved to a dedicated deterministic random stream (the global one gets
+consumed by particle effects and camera shake, so it cannot be reproduced), letting the server recreate
+exactly the same food positions.
+
+The server also validates that the trail is legal, that the score stays within the map's bounds, that
+the elapsed time is long enough to cover those steps, and rejects resubmitting the same run via a
+`runId`.
+
+> Deployment and rule-sync notes: **[docs/排行榜部署.md](docs/排行榜部署.md)**.
+> The game rules exist twice — client and server — and must be kept in sync.
+> `tools/simcheck/` verifies that they agree.
 
 ## Opening in Unity
 
@@ -110,9 +131,34 @@ Assets/
 │   ├── LightFollowCamera.cs  Directional light that tracks the camera
 │   ├── AudioManager.cs       Procedural music and sound effects
 │   ├── GameSettings.cs       PlayerPrefs-backed settings
-│   └── SliderReleaseSound.cs Plays a preview when a slider is released
-├── Editor/SnakeBuild.cs      One-click scene setup + player build
-└── Scenes/Game.unity         Ready-to-play scene
+│   ├── LeaderboardClient.cs  Leaderboard client (including the local board)
+│   ├── Skins.cs              Skin definitions and procedurally generated patterns
+│   ├── SliderReleaseSound.cs Plays a preview when a slider is released
+│   └── Sim/                  Leaderboard verifiability (rules must match the cloud function)
+│       ├── DeterministicRng.cs  Deterministic RNG (food placement)
+│       ├── SnakeSim.cs          Reference implementation of the game rules
+│       └── TrailCodec.cs        Move-trail encoding
+├── Editor/
+│   ├── SnakeBuild.cs         One-click scene setup + player build
+│   └── ShaderIncluder.cs     Adds custom shaders to the build (otherwise stripped)
+├── Resources/                Audio and texture assets
+├── Scenes/Game.unity         Ready-to-play scene
+└── *.shader                  Outline / sky / soft-shade and other custom shaders
+
+cloudfunctions/snake/         Leaderboard cloud function (Tencent CloudBase)
+├── index.js                  Entry point: GET /top, POST /submit
+├── lib/sim.js                Reference implementation of the game rules (server side)
+├── lib/rng.js                Deterministic RNG
+├── lib/trail.js              Move-trail encoding
+├── lib/validate.js           Server-side validation
+└── test/validate.test.js     Unit tests for the validation logic
+
+tools/simcheck/               Consistency verification (needs the dotnet SDK)
+├── UnityReplica.cs           A replica of SnakeGame's behaviour
+├── Program.cs                Generates test cases
+└── check.js                  JS-side comparison
+
+docs/排行榜部署.md            Leaderboard deployment and rule-sync notes
 ```
 
 ## License

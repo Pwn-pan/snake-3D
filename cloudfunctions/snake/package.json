@@ -1,0 +1,17 @@
+{
+  "name": "snake-leaderboard",
+  "version": "1.4.0",
+  "description": "3D 贪吃蛇排行榜云函数：服务端重放校验分数，防止刷榜",
+  "main": "index.js",
+  "scripts": {
+    "test": "node test/validate.test.js"
+  },
+  "dependencies": {
+    "wx-server-sdk": "~2.6.3"
+  },
+  "engines": {
+    "node": ">=16"
+  },
+  "author": "pwn",
+  "license": "MIT"
+}

@@ -2,6 +2,19 @@ using System.Collections.Generic;
 using UnityEngine;
 
 /// <summary>
+/// 一局游戏的提交快照：种子 + 轨迹的副本。
+/// 提交是异步的，过程中 moveTrail 可能被清空（切回菜单看演示），
+/// 所以提交前先拍个快照。
+/// </summary>
+public class RunSnapshot
+{
+    public uint seed;
+    public int difficulty;
+    public int gridSize;
+    public List<int> trail = new List<int>();
+}
+
+/// <summary>
 /// 3D 贪吃蛇：
 ///   · 地图可选 3×3×3 / 5×5×5 / 7×7×7，出生在地图正中
 ///   · 食物：3³=1 个，5³=2 个，7³=3 个
@@ -158,6 +171,68 @@ public class SnakeGame : MonoBehaviour
     static int FoodCountForSize(int size) => size <= 3 ? 1 : size <= 5 ? 2 : 3;
     static int TargetForSize(int size) => Mathf.RoundToInt(size * size * size * GameSettings.DifficultyPercent);
 
+    // ---------------- 排行榜可验证性 ----------------
+    // 食物生成改用独立、可复现的随机数（见 Sim/DeterministicRng.cs），
+    // 并记录本局的移动轨迹。服务端拿到「种子 + 轨迹」后可以重放整局，
+    // 独立算出真实分数，从而杜绝直接改分数刷榜。
+    private DeterministicRng foodRng;
+    private uint runSeed;
+    private int runDifficulty;                                 // 开局时的难度，重放必须用这个
+    private int runGridSize;                                    // 开局时的地图边长
+    private readonly List<int> moveTrail = new List<int>();   // 每一步的方向编码
+
+    /// <summary>本局随机种子（服务端重放需要）。</summary>
+    public uint RunSeed => runSeed;
+
+    /// <summary>本局移动轨迹（每步一个方向编码）。</summary>
+    public IReadOnlyList<int> MoveTrail => moveTrail;
+
+    /// <summary>本局移动步数。</summary>
+    public int MoveCount => moveTrail.Count;
+
+    /// <summary>
+    /// 取出本局的提交数据（快照）。
+    ///
+    /// 提交是异步的，中途玩家可能切回菜单触发演示模式，
+    /// 那会清空 moveTrail。所以这里一次性把种子和轨迹都复制出来，
+    /// 保证提交出去的数据和这一局是对得上的。
+    /// </summary>
+    public RunSnapshot TakeSnapshot()
+    {
+        return new RunSnapshot
+        {
+            seed = runSeed,
+            difficulty = runDifficulty,
+            gridSize = runGridSize,
+            trail = new List<int>(moveTrail)
+        };
+    }
+
+    /// <summary>
+    /// 用同样的种子和轨迹重放一局，返回算出的分数；失败返回 -1。
+    /// 用的是开局时锁定的难度与地图边长，不受之后的设置变动影响。
+    /// </summary>
+    public int ReplayScore()
+    {
+        var sim = new SnakeSim(runGridSize, runDifficulty, runSeed);
+        foreach (int code in moveTrail)
+        {
+            if (!sim.Step(code)) return -1;
+        }
+        return sim.Score;
+    }
+
+    /// <summary>
+    /// 结束一局时调用：本地重放校验分数与实际分数是否一致。
+    /// 万一客户端和服务端的规则实现出现偏差，这里能第一时间发现。
+    /// </summary>
+    void FinalizeRunScore()
+    {
+        int replayed = ReplayScore();
+        if (replayed >= 0 && replayed != score)
+            Debug.LogWarning($"[排行] 本地重放分数 {replayed} 与实际分数 {score} 不一致，提交时以服务端重放为准。");
+    }
+
     static Material MakeMaterial(Color c, float smoothness = 0.55f, float metallic = 0.05f, Color? emission = null)
     {
         var sh = Shader.Find("Standard");
@@ -230,6 +305,18 @@ public class SnakeGame : MonoBehaviour
         MoveInterval = GameSettings.MoveInterval;
         if (wallGraceFactor <= 0.01f) wallGraceFactor = 1f;
         gridSize = GameSettings.MapSize;
+        // 演示模式也要有随机流可用，正式对局的种子会在 StartGame 里重置
+        foodRng = new DeterministicRng(PickSeed());
+    }
+
+    /// <summary>
+    /// 取一个 31 位随机种子（避开 0，那是 xorshift 的退化态）。
+    /// 限制在 31 位内，是为了让它转成 int 上传时不会出现负数。
+    /// </summary>
+    static uint PickSeed()
+    {
+        uint s = (uint)UnityEngine.Random.Range(1, int.MaxValue);
+        return s == 0 ? 1u : s;
     }
 
     void Start()
@@ -597,6 +684,14 @@ public class SnakeGame : MonoBehaviour
         initialLength = Mathf.Clamp(GameSettings.InitialLength, 1, gridSize);
         bodyRevealed = false;
 
+        // 新的一局：重置随机流与轨迹。
+        // 种子必须在 RefreshFoods() 之前设好，因为开局就会生成食物。
+        runSeed = PickSeed();
+        foodRng = new DeterministicRng(runSeed);
+        moveTrail.Clear();
+        runDifficulty = GameSettings.Difficulty;
+        runGridSize = gridSize;
+
         StopDemo();
         if (menuDecorRoot != null) menuDecorRoot.gameObject.SetActive(false);
         BuildWorld();          // 清空重建：边界 / 蛇 / 食物
@@ -686,6 +781,10 @@ public class SnakeGame : MonoBehaviour
         gridSize = 5;
         targetScore = TargetForSize(gridSize);
         foodCount = FoodCountForSize(gridSize);
+
+        // 演示用独立的随机流，避免消费掉正式对局的随机序列
+        foodRng = new DeterministicRng(PickSeed());
+        moveTrail.Clear();
 
         BuildWorld();
         cells.Clear();
@@ -814,6 +913,11 @@ public class SnakeGame : MonoBehaviour
         }
 
         faceDir = step;
+
+        // 记录这一步的方向（供服务端重放校验）。
+        // 必须在 dir / verticalMode 都确定之后取，才是真正生效的步进方向。
+        if (SnakeSim.TryEncode(new SimVec3(step.x, step.y, step.z), out int dirCode))
+            moveTrail.Add(dirCode);
 
         bool eating = foodCells.Contains(next);
         var old = new List<Vector3Int>(cells);
@@ -1431,7 +1535,12 @@ public class SnakeGame : MonoBehaviour
         int guard = 0;
         while (guard++ < 5000)
         {
-            var c = new Vector3Int(Random.Range(0, gridSize), Random.Range(0, gridSize), Random.Range(0, gridSize));
+            // 用独立的确定性随机流，避免被特效/镜头抖动等其它 Random 调用干扰，
+            // 保证服务端能用同样的种子重放出同样的食物位置。
+            var c = new Vector3Int(
+                foodRng.Range(gridSize),
+                foodRng.Range(gridSize),
+                foodRng.Range(gridSize));
             if (cells.Contains(c)) continue;
             if (foodCells.Contains(c)) continue;
             foodCells.Add(c);
@@ -1731,6 +1840,11 @@ public class SnakeGame : MonoBehaviour
         state = GameState.GameOver;
         blockedByWall = false;
         FreezeVisuals();
+
+        // 本地重放校验：确认这局的轨迹能复现出同样的分数。
+        // 万一客户端与服务端规则有偏差，这里能第一时间发现。
+        FinalizeRunScore();
+
         if (AudioManager.Instance != null)
         {
             if (won) AudioManager.Instance.PlayWin();

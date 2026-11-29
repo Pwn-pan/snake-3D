@@ -329,7 +329,12 @@ public class MenuUI : MonoBehaviour
         var client = LeaderboardClient.Instance;
         if (client == null) return;
 
-        bool ok = await client.SubmitAsync(GameSettings.Difficulty, GameSettings.MapSize, score, seconds);
+        // 先取快照再提交：提交是异步的，中途可能切回菜单把轨迹清掉
+        var snapshot = game.TakeSnapshot();
+
+        // 带上本局的种子和移动轨迹，服务端会重放整局自己算分
+        bool ok = await client.SubmitAsync(GameSettings.Difficulty, GameSettings.MapSize,
+                                           score, seconds, snapshot);
         Debug.Log(ok
             ? $"[排行榜] 已提交 {score} 分（{seconds:0.0}s）"
             : "[排行榜] 提交失败：" + client.Error);

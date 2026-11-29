@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <AssemblyName>simcheck</AssemblyName>
+    <RootNamespace>simcheck</RootNamespace>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="UnityReplica.cs" />
+    <Compile Include="../../Assets/Snake/Sim/DeterministicRng.cs" />
+    <Compile Include="../../Assets/Snake/Sim/SnakeSim.cs" />
+    <Compile Include="../../Assets/Snake/Sim/TrailCodec.cs" />
+  </ItemGroup>
+</Project>
