@@ -1,242 +1,208 @@
-'use strict';
-
 /**
- * 3D 贪吃蛇 · 排行榜云函数
+ * 3D 贪吃蛇 —— 排行榜云函数（腾讯云开发 CloudBase / 云存储版）
  *
- * 路由（腾讯云开发 HTTP 访问服务把 /snake/* 映射到这里）：
- *   GET  /snake/top?board=snake_d2_m5&limit=10   读取排行榜
- *   POST /snake/submit                            提交成绩（服务端校验）
+ * 不依赖数据库：每个榜单存成云存储里的一个 JSON 文件
+ *   leaderboard/snake_d2_m3.json
+ *   leaderboard/snake_d2_m5.json
+ *   leaderboard/snake_d2_m7.json
  *
- * 数据存储在云存储的 leaderboard bucket 里，每个榜单一个 JSON 文件，
- * 与旧版保持一致，历史成绩不受影响。
+ * 路由：
+ *   GET  /top?board=snake_d2_m5&limit=10
+ *   POST /submit   {"board","name","score","seconds","seed","moves","trail","runId"}
  *
- * 相比旧版的关键变化：submit 会用「种子 + 移动轨迹」重放整局，
+ * 与旧版的差异：submit 会用「种子 + 轨迹」重放整局，
  * 由服务端自己算出真实分数，客户端报的分数只用来对照。
  */
 
-const cloud = require('wx-server-sdk');
+const cloudbase = require('@cloudbase/node-sdk');
 const { validateSubmission, parseBoard } = require('./lib/validate');
 
-cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
+const app = cloudbase.init({
+  env: cloudbase.SYMBOL_CURRENT_ENV,
+  // 官方注入的变量名是 CLOUDBASE_APIKEY；也兼容手动配置的 CB_APIKEY
+  accessKey: process.env.CLOUDBASE_APIKEY || process.env.CB_APIKEY || undefined
+});
 
-const BUCKET = 'leaderboard';
+const ALLOWED_BOARDS = ['snake_d2_m3', 'snake_d2_m5', 'snake_d2_m7'];
+const MAX_ENTRIES = 200;
+const BUCKET_NAME = 'leaderboard';
 
-/** 每个榜单最多保留多少条成绩。 */
-const MAX_ENTRIES = 50;
-
-/** 同一 runId 只允许提交一次（防重放）。 */
+/** 同一 runId 只收一次（防重放）。 */
 const USED_RUNS = new Set();
 
-/** 简单的内存限流：同一 IP 10 秒内最多 5 次提交。 */
-const rateBuckets = new Map();
-const RATE_WINDOW_MS = 10_000;
-const RATE_MAX = 5;
+const ENV_ID =
+  process.env.TCB_ENV ||
+  process.env.SCF_NAMESPACE ||
+  process.env.TCB_ENV_ID ||
+  '';
 
-/** 取当前环境 ID，用于拼云存储的完整 fileID。 */
-function currentEnvId() {
-  try {
-    const ctx = cloud.getWXContext();
-    if (ctx && ctx.ENV) return ctx.ENV;
-  } catch {
-    // 某些环境取不到上下文，退回环境变量
-  }
-  return process.env.TCB_ENV || process.env.SCF_NAMESPACE || process.env.SCF_ENV || '';
-}
-
-function boardFile(board) {
-  return `${board}.json`;
-}
-
-/** 云存储里的完整 fileID。 */
-function fullFileId(fileName) {
-  const env = currentEnvId();
-  return env ? `cloud://${env}.${BUCKET}/${fileName}` : `cloud://${BUCKET}/${fileName}`;
-}
-
-/**
- * 读取某个榜单的全部成绩。
- * 兼容两种历史格式：直接是数组，或 { entries: [...] }。
- */
-async function readBoard(board) {
-  try {
-    const res = await cloud.downloadFile({ fileID: fullFileId(boardFile(board)) });
-    const text = res.fileContent.toString('utf8');
-    const data = JSON.parse(text);
-    if (Array.isArray(data)) return data;
-    if (data && Array.isArray(data.entries)) return data.entries;
-    return [];
-  } catch (err) {
-    // 文件不存在是正常情况（还没人玩过这个榜单）
-    return [];
-  }
-}
-
-/** 写回某个榜单。 */
-async function writeBoard(board, entries) {
-  const content = JSON.stringify({ entries }, null, 2);
-  await cloud.uploadFile({
-    cloudPath: `${BUCKET}/${boardFile(board)}`,
-    fileContent: Buffer.from(content, 'utf8'),
-  });
-}
-
-/** 同名只保留最好成绩；同分则用时短者胜。 */
-function isBetter(candidate, existing) {
-  if (!existing) return true;
-  if (candidate.score !== existing.score) return candidate.score > existing.score;
-  return candidate.seconds < existing.seconds;
-}
-
-function rateLimited(ip) {
-  const now = Date.now();
-  const hits = (rateBuckets.get(ip) || []).filter((t) => now - t < RATE_WINDOW_MS);
-  hits.push(now);
-  rateBuckets.set(ip, hits);
-  if (rateBuckets.size > 5000) rateBuckets.clear(); // 简单兜底，防止无限增长
-  return hits.length > RATE_MAX;
-}
-
-/** 解析请求体（HTTP 访问服务转发的 body 可能是字符串或已解析对象）。 */
-function parseBody(event) {
-  if (!event || !event.body) return {};
-  if (typeof event.body === 'object') return event.body;
-  try {
-    return JSON.parse(event.body);
-  } catch {
-    return {};
-  }
-}
-
-function getQuery(event) {
-  if (!event) return {};
-  if (event.queryStringParameters) return event.queryStringParameters;
-  if (event.query) return event.query;
-  return {};
-}
-
-function reply(data, statusCode = 200) {
+function json(statusCode, obj) {
   return {
     statusCode,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': '*',
+      'Access-Control-Allow-Methods': 'GET,POST,OPTIONS'
+    },
+    body: JSON.stringify(obj)
   };
 }
 
-/** GET /top */
-async function handleTop(event) {
-  const q = getQuery(event);
-  const board = String(q.board || '');
-  if (!parseBoard(board)) {
-    return reply({ ok: false, error: 'unknown board' });
-  }
-
-  const limit = Math.min(Math.max(parseInt(q.limit, 10) || 10, 1), MAX_ENTRIES);
-  const entries = await readBoard(board);
-
-  const ranked = entries
-    .slice()
-    .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.seconds - b.seconds))
-    .slice(0, limit)
-    .map((e, i) => ({
-      rank: i + 1,
-      name: e.name,
-      score: e.score,
-      seconds: e.seconds,
-    }));
-
-  return reply({ ok: true, entries: ranked, bucket: BUCKET });
+function cleanName(name) {
+  if (typeof name !== 'string') return '';
+  return name.replace(/[\r\n\t]/g, ' ').trim().slice(0, 16);
 }
 
-/** POST /submit */
-async function handleSubmit(event) {
-  const headers = (event && event.headers) || {};
-  const ip = headers['x-forwarded-for'] || headers['X-Forwarded-For'] || 'unknown';
+const bucket = app.storage.from(BUCKET_NAME);
 
-  if (rateLimited(ip)) {
-    return reply({ ok: false, error: 'too many requests' }, 429);
-  }
+/** 把各种可能的下载返回类型统一转成字符串 */
+async function toText(data) {
+  if (data == null) return null;
+  if (typeof data === 'string') return data;
+  if (typeof data.text === 'function') return await data.text();
+  if (Buffer.isBuffer(data)) return data.toString('utf8');
+  if (data instanceof ArrayBuffer) return Buffer.from(new Uint8Array(data)).toString('utf8');
+  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8');
+  if (data.body != null) return await toText(data.body);
+  if (data.data != null) return await toText(data.data);
+  return null;
+}
 
-  const body = parseBody(event);
-  const board = String(body.board || '');
-  const parsed = parseBoard(board);
-  if (!parsed) {
-    return reply({ ok: false, error: 'unknown board' });
-  }
+async function readBoard(board) {
+  try {
+    const res = await bucket.download(`${board}.json`);
+    const data = res && res.data !== undefined ? res.data : res;
+    const text = await toText(data);
+    if (!text) return { list: [], error: 'empty download' };
 
-  const name = sanitizeName(body.name);
-  if (!name) {
-    return reply({ ok: false, error: 'bad name' });
-  }
+    let parsed = JSON.parse(text);
 
-  // runId 防重放：同一局成绩不能反复提交
-  const runId = typeof body.runId === 'string' ? body.runId : '';
-  if (!runId) {
-    return reply({ ok: false, error: 'missing runId' });
-  }
-  if (USED_RUNS.has(runId)) {
-    return reply({ ok: false, error: 'duplicate submission' });
-  }
+    // 兼容旧格式：Buffer 被序列化成 {type:'Buffer',data:[...]}
+    if (parsed && parsed.type === 'Buffer' && Array.isArray(parsed.data)) {
+      const inner = Buffer.from(parsed.data).toString('utf8');
+      parsed = JSON.parse(inner);
+    }
 
-  const check = validateSubmission(body, {
-    gridSize: parsed.gridSize,
-    difficulty: parsed.difficulty,
+    if (Array.isArray(parsed)) return { list: parsed, error: null };
+    if (parsed && Array.isArray(parsed.entries)) return { list: parsed.entries, error: null };
+    return { list: [], error: null };
+  } catch (e) {
+    return { list: [], error: String(e && (e.message || e)) };
+  }
+}
+
+async function writeBoard(board, list) {
+  const text = JSON.stringify(list);
+  // 直接传字符串：SDK 对非字符串会做 String() 转换
+  const res = await bucket.upload(`${board}.json`, text, {
+    contentType: 'application/json',
+    upsert: true
   });
-  if (!check.ok) {
-    return reply({ ok: false, error: check.reason });
-  }
-
-  USED_RUNS.add(runId);
-  if (USED_RUNS.size > 10000) USED_RUNS.clear();
-
-  const score = check.score;
-  const seconds = Number(body.seconds);
-
-  const entries = await readBoard(board);
-  const existing = entries.find((e) => e.name === name);
-  const candidate = { name, score, seconds };
-
-  if (!isBetter(candidate, existing)) {
-    return reply({ ok: true, updated: false, fileID: '' });
-  }
-
-  if (existing) {
-    existing.score = score;
-    existing.seconds = seconds;
-  } else {
-    entries.push(candidate);
-  }
-
-  entries.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.seconds - b.seconds));
-  const kept = entries.slice(0, MAX_ENTRIES);
-
-  await writeBoard(board, kept);
-  return reply({ ok: true, updated: true, fileID: boardFile(board) });
+  if (res && res.error) throw new Error(res.error.message || JSON.stringify(res.error));
+  return (res && (res.path || res.key || (res.data && res.data.path))) || `${board}.json`;
 }
 
-/** 昵称清洗：去掉控制字符，限制长度。 */
-function sanitizeName(raw) {
-  if (typeof raw !== 'string') return '';
-  const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, '').trim();
-  if (!cleaned) return '';
-  return cleaned.slice(0, 16);
+function sortBoard(list) {
+  return list.sort((a, b) => (b.score - a.score) || (a.seconds - b.seconds));
 }
 
 exports.main = async (event) => {
-  const path = (event && (event.path || (event.requestContext && event.requestContext.path))) || '';
-  const method =
-    (event && (event.httpMethod || (event.requestContext && event.requestContext.httpMethod))) || 'GET';
+  const method = (event.httpMethod || 'GET').toUpperCase();
+  const path = (event.path || '/').replace(/\/+$/, '') || '/';
+
+  if (method === 'OPTIONS') return json(200, { ok: true });
 
   try {
-    if (path.endsWith('/top') || path.endsWith('/top/')) {
-      return await handleTop(event);
+    // ---------- 读取榜单 ----------
+    if (method === 'GET' && path.endsWith('/top')) {
+      const q = event.queryStringParameters || {};
+      const board = String(q.board || '');
+      const limit = Math.min(20, Math.max(1, parseInt(q.limit || '10', 10) || 10));
+
+      if (!ALLOWED_BOARDS.includes(board)) return json(400, { ok: false, error: 'unknown board' });
+
+      const read = await readBoard(board);
+      const list = sortBoard(read.list || []);
+      const entries = list.slice(0, limit).map((r, i) => ({
+        rank: i + 1,
+        name: r.name,
+        score: r.score,
+        seconds: r.seconds
+      }));
+
+      return json(200, { ok: true, entries, readError: read.error || null, bucket: BUCKET_NAME });
     }
-    if (path.endsWith('/submit') || path.endsWith('/submit/')) {
-      if (method === 'POST') return await handleSubmit(event);
-      return reply({ ok: false, error: 'method not allowed' }, 405);
+
+    // ---------- 提交成绩（服务端重放校验）----------
+    if (method === 'POST' && path.endsWith('/submit')) {
+      let body = event.body;
+      if (typeof body === 'string') body = JSON.parse(body || '{}');
+      body = body || {};
+
+      const board = String(body.board || '');
+      if (!ALLOWED_BOARDS.includes(board)) return json(400, { ok: false, error: 'unknown board' });
+
+      const meta = parseBoard(board);
+      if (!meta) return json(400, { ok: false, error: 'unknown board' });
+
+      // 用种子 + 轨迹重算真实分数
+      const check = validateSubmission(body, meta);
+      if (!check.ok) {
+        return json(400, { ok: false, error: check.reason || 'invalid submission' });
+      }
+
+      const name = cleanName(body.name) || '匿名玩家';
+      const score = check.score;                       // 以服务端结果为准
+      const seconds = Math.max(0, Number(body.seconds) || 0);
+
+      const runId = String(body.runId || '');
+      if (runId) {
+        if (USED_RUNS.has(runId)) return json(409, { ok: false, error: 'duplicate run' });
+        USED_RUNS.add(runId);
+        if (USED_RUNS.size > 5000) {
+          USED_RUNS.delete(USED_RUNS.values().next().value);
+        }
+      }
+
+      const read = await readBoard(board);
+      const list = Array.isArray(read.list) ? read.list : [];
+      const idx = list.findIndex((r) => r && r.name === name);
+
+      if (idx >= 0) {
+        const old = list[idx];
+        const better =
+          score > old.score || (score === old.score && seconds < (old.seconds || Infinity));
+        if (better) {
+          list[idx] = { name, score, seconds, updatedAt: Date.now() };
+        }
+      } else {
+        list.push({ name, score, seconds, updatedAt: Date.now() });
+      }
+
+      sortBoard(list);
+      const fileID = await writeBoard(board, list.slice(0, MAX_ENTRIES));
+
+      return json(200, { ok: true, updated: true, score, fileID, envId: ENV_ID });
     }
-    return reply({ ok: false, error: 'not found', path, method }, 404);
-  } catch (err) {
-    console.error('[snake] 处理失败', err);
-    return reply({ ok: false, error: 'internal error' }, 500);
+
+    // ---------- 调试：直接看某榜前几条 ----------
+    if (method === 'GET' && path.endsWith('/debug')) {
+      const q = event.queryStringParameters || {};
+      const board = ALLOWED_BOARDS.includes(String(q.board)) ? String(q.board) : 'snake_d2_m5';
+      const read = await readBoard(board);
+      return json(200, {
+        ok: true,
+        board,
+        count: read.list.length,
+        error: read.error,
+        entries: (read.list || []).slice(0, 5)
+      });
+    }
+
+    return json(404, { ok: false, error: 'not found', path, method });
+  } catch (e) {
+    console.error('[snake-leaderboard]', e);
+    return json(500, { ok: false, error: String(e && e.message ? e.message : e) });
   }
 };
